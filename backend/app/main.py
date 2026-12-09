@@ -11,6 +11,13 @@ from .db import Base, engine
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     Base.metadata.create_all(bind=engine)
+    # SQLite 简易迁移：create_all 不给旧表加列，这里补 semantic_model_yaml
+    from sqlalchemy import text
+    with engine.begin() as conn:
+        try:
+            conn.execute(text("ALTER TABLE charts ADD COLUMN semantic_model_yaml TEXT DEFAULT ''"))
+        except Exception:
+            pass  # 列已存在
     yield
 
 

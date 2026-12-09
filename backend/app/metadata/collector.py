@@ -26,6 +26,8 @@ def test_connection(ds: Datasource) -> bool:
         with engine.connect() as conn:
             conn.execute(text("SELECT 1"))
         return True
+    except Exception:  # noqa: BLE001 连接失败（密码错/网络不通等）→ 返回 False，由上层给友好提示
+        return False
     finally:
         engine.dispose()
 
@@ -79,7 +81,6 @@ def _pg_column_comments(engine, table_name: str) -> dict[str, str]:
 def collect(ds: Datasource, db) -> int:
     """采集数据源元数据，返回采集到的表数量。"""
     settings = get_settings()
-
     engine = create_engine(_build_datasource_url(ds), pool_pre_ping=True)
     try:
         inspector = inspect(engine)

@@ -12,7 +12,11 @@ from .semantic.model import parse_semantic_model
 
 
 def _load_models(db: Session, chart) -> tuple[SemanticModel, list]:
-    """加载数据源下所有 active 语义模型，主模型为 chart 引用的模型。"""
+    """加载数据源下所有 active 语义模型，主模型为 chart 引用的模型。
+
+    真锁定：主模型优先用 chart 保存时的 YAML 快照编译（口径不随模型更新漂移），
+    join 关联的其他模型用最新 active 版本。
+    """
     sm = db.query(SemanticModel).filter(
         SemanticModel.name == chart.semantic_model_name,
         SemanticModel.status == "active",
@@ -21,10 +25,12 @@ def _load_models(db: Session, chart) -> tuple[SemanticModel, list]:
         SemanticModel.datasource_id == chart.datasource_id,
         SemanticModel.status == "active",
     ).all()
+    snapshot = getattr(chart, "semantic_model_yaml", "") or ""
     model_defs = []
     for m in others:
         try:
-            model_defs.append(parse_semantic_model(m.yaml_content))
+            yaml = snapshot if (m.name == chart.semantic_model_name and snapshot) else m.yaml_content
+            model_defs.append(parse_semantic_model(yaml))
         except Exception:  # noqa: BLE001
             continue
     return sm, model_defs

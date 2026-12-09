@@ -4,7 +4,7 @@ from sqlalchemy.orm import Session
 from .. import schemas
 from ..db import get_db
 from ..metadata import collector
-from ..models import ColumnMeta, Datasource, TableMeta, User
+from ..models import ColumnMeta, Datasource, SemanticModel, TableMeta, User
 from .deps import require_admin
 
 router = APIRouter(prefix="/datasources", tags=["datasources"])
@@ -65,10 +65,12 @@ def verify_timezone(ds_id: int, db: Session = Depends(get_db), _: User = Depends
 
 @router.delete("/{ds_id}")
 def delete_datasource(ds_id: int, db: Session = Depends(get_db), _: User = Depends(require_admin)):
-    """删除数据源及其元数据。"""
+    """删除数据源及其元数据、其下语义模型（级联，不留孤儿）。"""
     ds = db.get(Datasource, ds_id)
     if not ds:
         raise HTTPException(status_code=404, detail="数据源不存在")
+    # 级联删除其下的语义模型（否则语义模型会变成孤儿，datasource_id 指向已删记录）
+    db.query(SemanticModel).filter(SemanticModel.datasource_id == ds_id).delete()
     # 删关联的元数据（表/列）
     tables = db.query(TableMeta).filter(TableMeta.datasource_id == ds_id).all()
     for t in tables:

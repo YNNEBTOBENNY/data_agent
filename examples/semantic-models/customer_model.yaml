@@ -1,5 +1,5 @@
 # 客户维度语义模型（样例）
-# 对应 docker/sample_data 中的 dim_customers 表
+# 对应 examples/data 中的 dim_customers 表
 model: customer_model
 table: dim_customers
 

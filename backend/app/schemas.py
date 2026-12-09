@@ -52,6 +52,21 @@ class QueryResult(BaseModel):
     join_path: str
     corrected: bool = False
     correction_count: int = 0
+    analysis: dict | None = None  # 抽象分析结果 {type, conclusion, facts, supporting}
+    reasoning: str | None = None  # LLM 思考链（deepseek thinking 模式），用于前端可视化
+
+
+class ClarifyQuestion(BaseModel):
+    question: str
+    options: list[str] = []
+    slot: str = ""
+
+
+class ClarifyResult(BaseModel):
+    """二档模糊词/缺关键参数时返回的追问结果。"""
+    needs_clarification: bool = True
+    questions: list[ClarifyQuestion]
+    reasoning: str | None = None
 
 
 class ChartCreate(BaseModel):

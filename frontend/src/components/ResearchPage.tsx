@@ -7,6 +7,8 @@ import {
   Collapse,
   Form,
   Input,
+  Modal,
+  Radio,
   Row,
   Select,
   Space,
@@ -14,6 +16,8 @@ import {
   Typography,
 } from 'antd'
 import { api, Datasource } from '../api'
+
+const CUSTOM = '__custom__'
 
 interface RoundResult {
   round_number: number
@@ -51,6 +55,10 @@ export default function ResearchPage({
 
   const [form] = Form.useForm()
   const seededRef = useRef(false)
+  const runningRef = useRef(false)
+  const [clarify, setClarify] = useState<{ originalQuestion: string; question: string; options: string[] } | null>(null)
+  const [clarifyAnswer, setClarifyAnswer] = useState('')
+  const [clarifyCustom, setClarifyCustom] = useState('')
 
   useEffect(() => {
     if (seed && !seededRef.current) {
@@ -86,18 +94,50 @@ export default function ResearchPage({
   }
 
   const runRound = async (question: string, action = 'execute') => {
-    if (!sessionId) return
+    if (!sessionId || runningRef.current) return
+    if (!question || !question.trim()) {
+      setError('问题不能为空')
+      return
+    }
+    runningRef.current = true
     setLoading(true)
     setError('')
     try {
       const r = await api.runResearchRound(sessionId, question, action)
-      setRounds((prev) => [...prev, r])
-      setCurrentSuggestion(r.suggestion || '')
+      if (r.needs_clarification) {
+        const q0 = r.questions?.[0]
+        setClarify({
+          originalQuestion: question,
+          question: q0?.question || '请补充说明',
+          options: q0?.options || [],
+        })
+        setClarifyAnswer('')
+        return
+      }
+      if (r.multi) {
+        setRounds((prev) => [...prev, ...(r.rounds || [])])
+        setCurrentSuggestion(r.suggestion || '')
+      } else {
+        setRounds((prev) => [...prev, r])
+        setCurrentSuggestion(r.suggestion || '')
+      }
     } catch (e: any) {
       setError(e?.response?.data?.detail ?? String(e))
     } finally {
+      runningRef.current = false
       setLoading(false)
     }
+  }
+
+  const submitClarify = async () => {
+    if (!clarify) return
+    const sel = clarifyAnswer
+    const ans = sel === CUSTOM ? (clarifyCustom || '') : (sel || clarify.options[0] || '')
+    const newQuestion = `${clarify.originalQuestion}（澄清：${clarify.question}=${ans}）`
+    setClarify(null)
+    setClarifyAnswer('')
+    setClarifyCustom('')
+    await runRound(newQuestion, 'execute')
   }
 
   const converge = async () => {
@@ -172,6 +212,48 @@ export default function ResearchPage({
 
         {error && <Alert type="error" message={error} style={{ marginTop: 12 }} />}
       </Col>
+
+      <Modal
+        open={!!clarify}
+        title="需要澄清"
+        onOk={submitClarify}
+        onCancel={() => { setClarify(null); setClarifyAnswer(''); setClarifyCustom('') }}
+        okText="确认"
+        cancelText="取消"
+        destroyOnClose
+      >
+        {clarify && (
+          <>
+            <Typography.Paragraph>{clarify.question}</Typography.Paragraph>
+            {clarify.options && clarify.options.length > 0 ? (
+              <>
+                <Radio.Group onChange={(e) => setClarifyAnswer(e.target.value)} value={clarifyAnswer}>
+                  <Space direction="vertical">
+                    {clarify.options.map((opt) => (
+                      <Radio key={opt} value={opt}>{opt}</Radio>
+                    ))}
+                    <Radio value={CUSTOM}>其他（手动填写）</Radio>
+                  </Space>
+                </Radio.Group>
+                {clarifyAnswer === CUSTOM && (
+                  <Input
+                    placeholder="请手动声明具体维度"
+                    value={clarifyCustom}
+                    onChange={(e) => setClarifyCustom(e.target.value)}
+                    style={{ marginTop: 8 }}
+                  />
+                )}
+              </>
+            ) : (
+              <Input
+                placeholder="请补充说明"
+                value={clarifyAnswer}
+                onChange={(e) => setClarifyAnswer(e.target.value)}
+              />
+            )}
+          </>
+        )}
+      </Modal>
 
       <Col span={14}>
         <Card title="研究过程" size="small">

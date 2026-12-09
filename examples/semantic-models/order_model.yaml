@@ -1,5 +1,5 @@
 # 电商订单语义模型（样例）
-# 对应 docker/sample_data 中的 fact_orders 表
+# 对应 examples/data 中的 fact_orders 表
 model: order_model
 table: fact_orders
 

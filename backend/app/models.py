@@ -154,6 +154,7 @@ class Chart(Base):
     intent_json: Mapped[str] = mapped_column(Text)
     semantic_model_name: Mapped[str] = mapped_column(String(64))
     semantic_model_version: Mapped[int] = mapped_column(Integer)
+    semantic_model_yaml: Mapped[str] = mapped_column(Text, default="")  # 创建时的语义模型快照（真锁定口径）
     status: Mapped[str] = mapped_column(String(16), default="pending")  # pending(待数据) | active | invalid
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)

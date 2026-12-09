@@ -52,6 +52,7 @@ def create_dashboard(
             intent_json=json.dumps(c.intent, ensure_ascii=False),
             semantic_model_name=c.semantic_model_name,
             semantic_model_version=sm.version,  # 保存时锁定当前版本号
+            semantic_model_yaml=sm.yaml_content,  # 快照语义模型，打开时按快照重编译
             status="pending",  # 待数据图表
             user_id=user.id,
         )

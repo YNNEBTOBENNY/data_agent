@@ -20,17 +20,24 @@ def _build_schema_context(tables: dict[str, list[dict]]) -> str:
     return "\n".join(lines)
 
 
-def generate_sql(question: str, tables: dict[str, list[dict]], dialect: str) -> str:
+def generate_sql(question: str, tables: dict[str, list[dict]], dialect: str, error_hint: str | None = None) -> str:
     """LLM 直接生成 SQL。tables: {表名: [{name, type}]}（经敏感过滤后）。"""
     llm = get_llm()
     schema = _build_schema_context(tables)
     dialect_hint = {"mysql": "MySQL", "postgres": "PostgreSQL"}.get(dialect, dialect)
+    hint = ""
+    if error_hint:
+        hint = (
+            f"\n注意：你上一次生成的 SQL 报错了，错误信息如下：\n{error_hint}\n"
+            "请修正错误（可能是括号不匹配、方言语法不兼容、列名/表名错误等）后重新输出。\n"
+        )
     prompt = (
         f"你是 SQL 专家。数据库方言：{dialect_hint}。\n"
         "根据下面的表结构，把用户问题写成一条只读 SELECT 查询。\n"
         "只输出 SQL 本身，不要解释，不要用代码块包裹。\n\n"
         f"表结构：\n{schema}\n\n"
         f"用户问题：{replace_pii(question)}"
+        f"{hint}"
     )
     sql = llm.chat_text(
         [{"role": "system", "content": "你只输出 SQL 语句，不做任何解释。"},

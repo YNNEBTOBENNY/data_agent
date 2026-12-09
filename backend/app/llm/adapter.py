@@ -2,6 +2,7 @@
 
 所有 LLM 调用必须经由本模块，出口处统一过 sanitizer，确保数据边界约束。
 """
+import asyncio
 import json
 import logging
 import time
@@ -37,6 +38,7 @@ class LLMAdapter:
         self.api_key = self.settings.llm_api_key
         self.model = self.settings.llm_model
         self.timeout = self.settings.llm_timeout_seconds
+        self._async_client: httpx.AsyncClient | None = None
 
     def _headers(self) -> dict[str, str]:
         return {
@@ -44,15 +46,13 @@ class LLMAdapter:
             "Content-Type": "application/json",
         }
 
-    def chat(
+    def _payload(
         self,
         messages: list[dict],
-        *,
         tools: list[dict] | None = None,
         temperature: float = 0.0,
         max_tokens: int | None = None,
     ) -> dict:
-        """调用 chat completions，返回完整响应 JSON（含 tool_calls / content）。"""
         payload: dict = {
             "model": self.model,
             "messages": messages,
@@ -63,6 +63,18 @@ class LLMAdapter:
             payload["tool_choice"] = "auto"
         if max_tokens:
             payload["max_tokens"] = max_tokens
+        return payload
+
+    def chat(
+        self,
+        messages: list[dict],
+        *,
+        tools: list[dict] | None = None,
+        temperature: float = 0.0,
+        max_tokens: int | None = None,
+    ) -> dict:
+        """调用 chat completions，返回完整响应 JSON（含 tool_calls / content）。"""
+        payload = self._payload(messages, tools=tools, temperature=temperature, max_tokens=max_tokens)
 
         # 统一出口 sanitize：messages 中的文本内容打码后出域
         sanitized_messages = self._sanitize_messages(messages)
@@ -91,6 +103,42 @@ class LLMAdapter:
             time.sleep(2 * (attempt + 1))  # 指数退避，缓解网络抖动
         raise LLMError("LLM 调用失败")
 
+    async def achat(
+        self,
+        messages: list[dict],
+        *,
+        tools: list[dict] | None = None,
+        temperature: float = 0.0,
+        max_tokens: int | None = None,
+    ) -> dict:
+        """异步 chat completions（可被取消），返回完整响应 JSON。"""
+        payload = self._payload(messages, tools=tools, temperature=temperature, max_tokens=max_tokens)
+        sanitized_messages = self._sanitize_messages(messages)
+        url = f"{self.base_url}/chat/completions"
+        if self._async_client is None or self._async_client.is_closed:
+            self._async_client = httpx.AsyncClient(timeout=self.timeout)
+        global _call_count
+        _call_count += 1
+        for attempt in range(3):
+            try:
+                resp = await self._async_client.post(
+                    url,
+                    headers=self._headers(),
+                    json={**payload, "messages": sanitized_messages},
+                )
+                resp.raise_for_status()
+                return resp.json()
+            except httpx.HTTPStatusError as e:
+                logger.warning("LLM async HTTP error (attempt %d): %s", attempt + 1, e)
+                if attempt == 2:
+                    raise LLMError(f"LLM 调用失败: {e.response.text[:500]}") from e
+            except httpx.HTTPError as e:
+                logger.warning("LLM async transport error (attempt %d): %s", attempt + 1, e)
+                if attempt == 2:
+                    raise LLMError(f"LLM 调用失败: {e}") from e
+            await asyncio.sleep(2 * (attempt + 1))
+        raise LLMError("LLM 调用失败")
+
     def _sanitize_messages(self, messages: list[dict]) -> list[dict]:
         """对 messages 中所有文本内容做 PII/敏感打码后再出域。"""
         keywords = self.settings.sensitive_keyword_list
@@ -116,6 +164,41 @@ class LLMAdapter:
             return resp["choices"][0]["message"]
         except (KeyError, IndexError) as e:
             raise LLMError(f"LLM 响应格式异常: {json.dumps(resp)[:500]}") from e
+
+    def chat_with_reasoning(
+        self, messages: list[dict], *, tools: list[dict] | None = None, **kwargs
+    ) -> tuple[dict, str]:
+        """返回 (message, reasoning)。reasoning 为 deepseek thinking 模式的思考链。"""
+        resp = self.chat(messages, tools=tools, **kwargs)
+        try:
+            msg = resp["choices"][0]["message"]
+        except (KeyError, IndexError) as e:
+            raise LLMError(f"LLM 响应格式异常: {json.dumps(resp)[:500]}") from e
+        return msg, msg.get("reasoning_content") or ""
+
+    async def achat_with_reasoning(
+        self, messages: list[dict], *, tools: list[dict] | None = None, **kwargs
+    ) -> tuple[dict, str]:
+        """异步返回 (message, reasoning)，可被取消。"""
+        resp = await self.achat(messages, tools=tools, **kwargs)
+        try:
+            msg = resp["choices"][0]["message"]
+        except (KeyError, IndexError) as e:
+            raise LLMError(f"LLM 响应格式异常: {json.dumps(resp)[:500]}") from e
+        return msg, msg.get("reasoning_content") or ""
+
+    async def achat_text(self, messages: list[dict], **kwargs) -> str:
+        """异步返回纯文本内容，可被取消。"""
+        resp = await self.achat(messages, **kwargs)
+        try:
+            return resp["choices"][0]["message"]["content"] or ""
+        except (KeyError, IndexError) as e:
+            raise LLMError(f"LLM 响应格式异常: {json.dumps(resp)[:500]}") from e
+
+    @staticmethod
+    def reasoning_of(message: dict) -> str:
+        """从 message 对象提取思考链（供已有 chat_with_tools 调用方复用）。"""
+        return message.get("reasoning_content") or ""
 
 
 _adapter: LLMAdapter | None = None

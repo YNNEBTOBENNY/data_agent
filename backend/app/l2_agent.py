@@ -5,14 +5,23 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 
 from sqlalchemy.orm import Session
 
-from .compiler.compiler import CompileError, compile_intent
+from .compiler.compiler import (
+    CompileError,
+    autocorrect_dimensions,
+    check_coverage,
+    compile_intent,
+    detect_ambiguity,
+    detect_semantic_conflicts,
+)
 from .executor.engine import ExecutionError, correct_and_execute, validate_readonly
 from .llm.adapter import get_llm
 from .models import Datasource, SemanticModel, User
+from .db import SessionLocal
 from .semantic.model import parse_semantic_model
 
 MAX_STEPS = 8
@@ -94,15 +103,18 @@ SYSTEM_PROMPT = (
     "5. run_intent/run_sql 返回 ok=True 即表示查询已成功执行，"
     "系统会自动把真实数据返回给用户；你只需基于返回的行数/列名概括即可，"
     "不要再反复调工具尝试获取具体数值。\n"
-    "6. 完成后用 finish 给出结论。\n"
-    "7. 不要编造数据，结果以工具返回为准。"
+    "6. 若 run_intent 返回 code=no_match（度量/维度一个都没匹配到语义模型），"
+    "说明问题可能与数据源无关或字段未建模，直接用 finish 说明，不要再用 run_sql 硬写 SQL。\n"
+    "7. 完成后用 finish 给出结论。\n"
+    "8. 不要编造数据，结果以工具返回为准。"
 )
 
 
 class AgentContext:
-    def __init__(self, db: Session, ds: Datasource) -> None:
+    def __init__(self, db: Session, ds: Datasource, question: str = "") -> None:
         self.db = db
         self.ds = ds
+        self.question = question
         self.models = (
             db.query(SemanticModel)
             .filter(SemanticModel.datasource_id == ds.id, SemanticModel.status == "active")
@@ -116,6 +128,7 @@ class AgentContext:
                 continue
         self.model_context = "\n\n".join(_build_model_context(m) for m in self.models if _build_model_context(m))
         self.physical_schema = _build_physical_schema(db, ds.id)
+        self.columns = _load_columns(db, ds.id)
         self.last_result = None  # 最后一次成功执行的完整结果（返回给用户）
 
     def schema(self) -> str:
@@ -193,6 +206,31 @@ def _execute_tool(ctx: AgentContext, name: str, args: dict) -> dict:
         intent = args.get("intent", {})
         if not isinstance(intent, dict) or not intent.get("measures"):
             return {"ok": False, "error": "intent 缺少 measures"}
+        cov = check_coverage(intent, ctx.model_defs)
+        if cov["all_unmatched"]:
+            return {
+                "ok": False,
+                "code": "no_match",
+                "error": f"度量/维度一个都没匹配到语义模型: {', '.join(cov['unmatched'][:5])}",
+            }
+        # 维度歧义 / 主语未建模：确定性检测，命中返回 ambiguous 信号，让 LLM 转 ask_user 追问
+        intent = autocorrect_dimensions(ctx.question, intent, ctx.model_defs)
+        ambig = detect_ambiguity(ctx.question, intent, ctx.model_defs)
+        if ambig:
+            return {
+                "ok": False,
+                "code": "ambiguous",
+                "error": ambig[0]["question"],
+                "options": ambig[0].get("options", []),
+            }
+        conflicts = detect_semantic_conflicts(ctx.question, intent, ctx.model_defs)
+        if conflicts:
+            return {
+                "ok": False,
+                "code": "ambiguous",
+                "error": conflicts[0]["question"],
+                "options": conflicts[0].get("options", []),
+            }
         try:
             compiled = compile_intent(intent, ctx.model_defs, ds.type)
         except CompileError as e:
@@ -220,7 +258,7 @@ def _execute_tool(ctx: AgentContext, name: str, args: dict) -> dict:
 
 def _execute_sql(ctx: AgentContext, sql: str, source: str) -> dict:
     try:
-        result = correct_and_execute(ctx.ds, sql, _load_columns(ctx.db, ctx.ds.id))
+        result = correct_and_execute(ctx.ds, sql, ctx.columns)
     except ExecutionError as e:
         return {"ok": False, "error": str(e)}
     # 优先保留 compile 结果（degrade 不覆盖 compile）
@@ -243,7 +281,7 @@ def _execute_sql(ctx: AgentContext, sql: str, source: str) -> dict:
 
 def run_agent(db: Session, user: User, ds: Datasource, question: str) -> dict:
     """运行 L2 agent 完成一次取数任务，返回结果 + 轨迹。"""
-    ctx = AgentContext(db, ds)
+    ctx = AgentContext(db, ds, question)
     llm = get_llm()
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT},
@@ -252,13 +290,19 @@ def run_agent(db: Session, user: User, ds: Datasource, question: str) -> dict:
     trajectory = []
     answer = ""
     for step in range(MAX_STEPS):
-        resp = llm.chat(messages, tools=TOOLS, temperature=0.0)
-        msg = resp["choices"][0]["message"]
+        msg, reasoning = llm.chat_with_reasoning(messages, tools=TOOLS, temperature=0.0)
         messages.append(msg)
         tool_calls = msg.get("tool_calls") or []
         if not tool_calls:
             # 无工具调用 → 视为直接给出结论
             answer = msg.get("content") or answer
+            trajectory.append({
+                "step": step + 1,
+                "tool": "finish",
+                "reasoning": reasoning,
+                "args": {},
+                "observation": {"answer": answer},
+            })
             break
         for tc in tool_calls:
             name = tc["function"]["name"]
@@ -267,7 +311,22 @@ def run_agent(db: Session, user: User, ds: Datasource, question: str) -> dict:
             except json.JSONDecodeError:
                 args = {}
             observation = _execute_tool(ctx, name, args)
-            trajectory.append({"step": step + 1, "tool": name, "args": args, "observation": observation})
+            trajectory.append({
+                "step": step + 1,
+                "tool": name,
+                "reasoning": reasoning,
+                "args": args,
+                "observation": observation,
+            })
+            if observation.get("code") == "ambiguous":
+                return {
+                    "question": question,
+                    "needs_clarification": True,
+                    "clarify": {"question": observation.get("error", ""), "options": observation.get("options", [])},
+                    "steps": len(trajectory),
+                    "trajectory": trajectory,
+                    "result": None,
+                }
             messages.append(
                 {"role": "tool", "tool_call_id": tc["id"], "content": json.dumps(observation, ensure_ascii=False)}
             )
@@ -282,6 +341,88 @@ def run_agent(db: Session, user: User, ds: Datasource, question: str) -> dict:
         answer = "（agent 未显式结束）"
 
     return {
+        "question": question,
+        "answer": answer,
+        "steps": len(trajectory),
+        "trajectory": trajectory,
+        "result": ctx.last_result,
+    }
+
+
+_EXECUTE_TIMEOUT_SECONDS = 130
+
+
+async def run_agent_stream(ds: Datasource, question: str):
+    """异步流式 L2 agent：逐步 yield 轨迹，可被客户端断开取消。"""
+    db = SessionLocal()
+    try:
+        ctx = AgentContext(db, ds, question)
+    finally:
+        db.close()
+
+    llm = get_llm()
+    messages = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": question},
+    ]
+    trajectory = []
+    answer = ""
+    yield "status", {"phase": "start"}
+    for step in range(MAX_STEPS):
+        msg, reasoning = await llm.achat_with_reasoning(messages, tools=TOOLS, temperature=0.0)
+        messages.append(msg)
+        tool_calls = msg.get("tool_calls") or []
+        if not tool_calls:
+            answer = msg.get("content") or answer
+            entry = {
+                "step": step + 1,
+                "tool": "finish",
+                "reasoning": reasoning,
+                "args": {},
+                "observation": {"answer": answer},
+            }
+            trajectory.append(entry)
+            yield "step", entry
+            break
+        name = ""
+        for tc in tool_calls:
+            name = tc["function"]["name"]
+            try:
+                args = json.loads(tc["function"].get("arguments", "{}"))
+            except json.JSONDecodeError:
+                args = {}
+            try:
+                observation = await asyncio.wait_for(
+                    asyncio.to_thread(_execute_tool, ctx, name, args),
+                    timeout=_EXECUTE_TIMEOUT_SECONDS,
+                )
+            except asyncio.TimeoutError:
+                observation = {"ok": False, "error": "工具执行超时"}
+            entry = {
+                "step": step + 1,
+                "tool": name,
+                "reasoning": reasoning,
+                "args": args,
+                "observation": observation,
+            }
+            trajectory.append(entry)
+            yield "step", entry
+            if observation.get("code") == "ambiguous":
+                yield "clarify", {"question": observation.get("error", ""), "options": observation.get("options", [])}
+                return
+            messages.append(
+                {"role": "tool", "tool_call_id": tc["id"], "content": json.dumps(observation, ensure_ascii=False)}
+            )
+            if name == "finish":
+                answer = observation.get("answer", "")
+                break
+        if name == "finish":
+            break
+
+    if not answer:
+        answer = "（agent 未显式结束）"
+
+    yield "result", {
         "question": question,
         "answer": answer,
         "steps": len(trajectory),

@@ -218,6 +218,13 @@ def _lit_value(v) -> str:
     return _lit(str(v))
 
 
+def _as_value_list(value) -> list:
+    """把 filter 的 value 归一化为列表（支持 list / 逗号分隔字符串）。"""
+    if isinstance(value, (list, tuple)):
+        return [str(v).strip() for v in value if str(v).strip()]
+    return [v.strip() for v in str(value).split(",") if v.strip()]
+
+
 def _resolve_field_physical(model: SemanticModelDef, business_name: str) -> str | None:
     for d in model.dimensions:
         if d.business_name == business_name:
@@ -226,6 +233,369 @@ def _resolve_field_physical(model: SemanticModelDef, business_name: str) -> str 
         if c.business_name == business_name:
             return c.physical
     return None
+
+
+def check_coverage(intent: dict, models: list[SemanticModelDef]) -> dict:
+    """客观检查意图对语义模型的字段匹配情况（纯代码，不涉及 LLM 判断）。
+
+    返回 {matched, unmatched, all_unmatched}。
+    all_unmatched=True 表示意图里引用的度量/维度/过滤字段一个都没在语义模型里定义，
+    这是"问题与数据源无关 / 字段未建模 / 用词不同"的客观信号。
+    """
+    measure_names = {ms.business_name for m in models for ms in m.measures}
+    field_names = set()
+    for m in models:
+        for d in m.dimensions:
+            field_names.add(d.business_name)
+        for c in m.columns:
+            field_names.add(c.business_name)
+
+    refs: list[str] = []
+    refs += [r for r in (intent.get("measures") or []) if r]
+    refs += [r for r in (intent.get("dimensions") or []) if r]
+    for f in intent.get("filters") or []:
+        if f.get("field"):
+            refs.append(f["field"])
+    tr = intent.get("time_range")
+    if tr and tr.get("field"):
+        refs.append(tr["field"])
+    tg = intent.get("time_group")
+    if tg and tg.get("field"):
+        refs.append(tg["field"])
+    for d in intent.get("derived_measures") or []:
+        if d.get("measure"):
+            refs.append(d["measure"])
+        for k in ("start_field", "end_field"):
+            if d.get(k):
+                refs.append(d[k])
+    analysis = intent.get("analysis") or {}
+    if analysis.get("measure"):
+        refs.append(analysis["measure"])
+    if analysis.get("compare_measure"):
+        refs.append(analysis["compare_measure"])
+    if analysis.get("time_field"):
+        refs.append(analysis["time_field"])
+    if analysis.get("dimension"):
+        refs.append(analysis["dimension"])
+    for f in (analysis.get("filter"), analysis.get("compare_filter")):
+        if f and f.get("field"):
+            refs.append(f["field"])
+
+    if not refs:
+        return {"matched": [], "unmatched": [], "all_unmatched": True}
+
+    matched = [r for r in refs if r in measure_names or r in field_names]
+    unmatched = [r for r in refs if r not in measure_names and r not in field_names]
+    return {"matched": matched, "unmatched": unmatched, "all_unmatched": len(unmatched) == len(refs)}
+
+
+def _ambiguous_token(name: str, question: str) -> str:
+    """返回 name 在 question 中出现的最长后缀/前缀（即用户实际使用的简称）。"""
+    best = ""
+    for i in range(1, len(name) + 1):
+        if name[-i:] in question:
+            best = name[-i:]
+    for i in range(1, len(name) + 1):
+        if name[:i] in question and len(name[:i]) > len(best):
+            best = name[:i]
+    return best
+
+
+def _dimension_names(models: list[SemanticModelDef]) -> list[str]:
+    names: list[str] = []
+    for m in models:
+        for d in m.dimensions:
+            names.append(d.business_name)
+        for c in m.columns:
+            names.append(c.business_name)
+    return list(dict.fromkeys(names))
+
+
+def _all_business_names(models: list[SemanticModelDef]) -> list[str]:
+    """所有业务名：度量 + 维度 + 列（覆盖比对用）。"""
+    names: list[str] = []
+    for m in models:
+        for ms in m.measures:
+            names.append(ms.business_name)
+        for d in m.dimensions:
+            names.append(d.business_name)
+        for c in m.columns:
+            names.append(c.business_name)
+    return list(dict.fromkeys(names))
+
+
+def autocorrect_dimensions(question: str, intent: dict, models: list[SemanticModelDef]) -> dict:
+    """确定性修正：若问题里出现完整维度名，而意图选的是另一个同源维度（如「各卖家城市的营收」
+    里 LLM 误选「卖家州」），则把维度改回问题里明确写出的那个，防 LLM 误选。"""
+    dims = intent.get("dimensions") or []
+    if not dims:
+        return intent
+    names = _dimension_names(models)
+    new_dims = list(dims)
+    changed = False
+    for i, d in enumerate(dims):
+        if not d or d in question:
+            continue
+        token = _ambiguous_token(d, question)
+        if not token:
+            continue
+        candidates = [n for n in names if n != d and (n.endswith(token) or n.startswith(token))]
+        exact = [c for c in candidates if c in question]
+        if exact:
+            new_dims[i] = exact[0]
+            changed = True
+    if not changed:
+        return intent
+    out = dict(intent)
+    out["dimensions"] = new_dims
+    return out
+
+
+def detect_ambiguity(question: str, intent: dict, models: list[SemanticModelDef]) -> list[dict]:
+    """确定性消歧检查（纯代码，不涉及 LLM 判断）。
+
+    意图引用的维度，若其完整业务名未出现在原始问题中，而问题里的简称（后缀/前缀）
+    同时是多个维度业务名的公共部分，且问题里**没有出现任何一个候选的完整名**，
+    则判定为语义歧义，返回追问；否则返回空列表。
+    防止 LLM 在生成 Intent 时静默把「州」消歧成「卖家州/客户州」这类静默错误。
+    """
+    names = _dimension_names(models)
+    refs = [r for r in (intent.get("dimensions") or []) if r]
+    questions: list[dict] = []
+    for d in refs:
+        if not d or d in question:
+            continue
+        token = _ambiguous_token(d, question)
+        if not token:
+            continue
+        candidates = [n for n in names if n != d and (n.endswith(token) or n.startswith(token))]
+        if not candidates:
+            continue
+        # 问题里已出现某个候选的完整名 → 用户是明确的，非歧义（交由 autocorrect 修正）
+        if any(c in question for c in candidates):
+            continue
+        options = sorted({d, *candidates})
+        questions.append({
+            "question": f"「{token}」有歧义，请确认具体指哪个维度",
+            "options": options,
+            "slot": "dimension",
+        })
+    return questions
+
+
+def _collect_intent_refs(intent: dict) -> set[str]:
+    """收集 intent 里引用的所有业务名（度量 + 维度类字段），用于覆盖比对。"""
+    covered: set[str] = set()
+    covered.update(r for r in (intent.get("measures") or []) if r)
+    covered.update(r for r in (intent.get("dimensions") or []) if r)
+    for f in intent.get("filters") or []:
+        if f.get("field"):
+            covered.add(f["field"])
+    tr = intent.get("time_range")
+    if tr and tr.get("field"):
+        covered.add(tr["field"])
+    tg = intent.get("time_group")
+    if tg and tg.get("field"):
+        covered.add(tg["field"])
+    analysis = intent.get("analysis") or {}
+    if analysis.get("dimension"):
+        covered.add(analysis["dimension"])
+    if analysis.get("time_field"):
+        covered.add(analysis["time_field"])
+    # 派生度量里的度量 + 过滤字段 + 起止字段（如「现金占比」的 numerator）
+    for d in intent.get("derived_measures") or []:
+        for ref in (d.get("numerator"), d.get("denominator"), d):
+            if isinstance(ref, dict):
+                if ref.get("measure"):
+                    covered.add(ref["measure"])
+                f = ref.get("filter")
+                if isinstance(f, dict) and f.get("field"):
+                    covered.add(f["field"])
+        if d.get("start_field"):
+            covered.add(d["start_field"])
+        if d.get("end_field"):
+            covered.add(d["end_field"])
+    return covered
+
+
+def detect_missing_dimensions(question: str, intent: dict, models: list[SemanticModelDef]) -> list[dict]:
+    """确定性覆盖校验（纯代码）：问题里提到、但意图未覆盖的维度词（LLM 静默丢弃维度）。
+
+    与 detect_ambiguity 互补：detect_ambiguity 查「意图有维度、问题用简称」的歧义；
+    本函数查「问题里提到维度（全称或简称）、意图里却没有任何对应维度」的丢失。
+    """
+    names = _dimension_names(models)  # 维度 + 列（不含度量，度量丢失由独立校验器兜底）
+    covered = _collect_intent_refs(intent)  # 所有引用（含度量）
+
+    missing: list[str] = []
+    for name in names:
+        if name in question:
+            # 完整维度/列名出现在问题里，但未覆盖，且不是某个已覆盖词的子串（如「月费」是「月费总额」的子串）
+            if name not in covered and not any(name in c for c in covered):
+                missing.append(name)
+            continue
+        token = _ambiguous_token(name, question)
+        if not token:
+            continue
+        # token 本身若是某个已覆盖词（如度量「订单数」）的子串，说明它是那个词的简称，不是维度丢失
+        if any(token in c for c in covered):
+            continue
+        siblings = {n for n in names if token in n}
+        # 简称（含单字简称）确实指向某维度，但含该简称的维度一个都没被覆盖 → 丢失
+        if siblings and not any(s in covered for s in siblings):
+            missing.append(token)
+
+    seen: set[str] = set()
+    out: list[dict] = []
+    for m in missing:
+        if m in seen:
+            continue
+        seen.add(m)
+        out.append({
+            "question": f"问题里的「{m}」没有在查询中体现，请确认是否遗漏该维度",
+            "options": [],
+            "slot": "dimension",
+        })
+    return out
+
+
+_PERSON_SEEKING_RE = re.compile(r"谁|哪位|哪个人|哪一个|哪个司机|哪个客户|哪个用户|哪个卖家")
+
+
+def detect_semantic_conflicts(question: str, intent: dict, models: list[SemanticModelDef]) -> list[dict]:
+    """确定性语义冲突检查（纯代码）：返回追问列表。
+
+    针对「主语实体未建模」：问题明显在追问某个个体（谁/哪位/哪个…），
+    但意图里没有维度、只回标量聚合——很可能是 LLM 把未建模的主语（如「司机」）
+    丢弃后用了看似相关的度量替代，属静默幻觉，需向用户确认。
+    """
+    questions: list[dict] = []
+    dims = [d for d in (intent.get("dimensions") or []) if d]
+    # 有维度诉求（分组/排序到某个维度）时不算无主语，跳过
+    order_fields = [o.get("field") for o in (intent.get("order_by") or []) if o.get("field")]
+    dim_names = {d.business_name for m in models for d in m.dimensions}
+    has_entity_dim = bool(dims) or any(f in dim_names for f in order_fields)
+
+    if _PERSON_SEEKING_RE.search(question) and not has_entity_dim:
+        questions.append({
+            "question": "问题追问的是具体个体（谁/哪位），但当前数据源没有对应的个体维度，请确认查询对象",
+            "options": [],
+            "slot": "dimension",
+        })
+    return questions
+
+
+_ENTITY_SUPERLATIVE_RE = re.compile(r"最.{0,8}的|哪个|哪些")
+
+
+def needs_coverage_verify(question: str, intent: dict, models: list[SemanticModelDef]) -> bool:
+    """确定性门控：是否需要调用 LLM 做「问题→模型」覆盖校验（缺陷 9 兜底）。
+
+    触发条件（任一）：
+    1. 问题含实体/最高级追问（最…的 / 谁 / 哪位 / 哪个 / 哪些），但意图没有维度覆盖该主语；
+    2. 意图部分未匹配（引用了一些未定义的字段，但非全部未匹配）。
+    """
+    dims = [d for d in (intent.get("dimensions") or []) if d]
+    if _ENTITY_SUPERLATIVE_RE.search(question):
+        if not (dims and any(d in question for d in dims)):
+            return True
+    cov = check_coverage(intent, models)
+    if cov["matched"] and cov["unmatched"]:
+        return True
+    return False
+
+
+def compile_analysis(intent: dict, models: list[SemanticModelDef], dialect: str) -> dict:
+    """编译抽象分析的基础查询。返回 {type, sql, kind, extra_sql?}。
+
+    kind 表示基础查询返回的形态：single_value / time_series / raw_values / top_n。
+    本地分析模块（app/analysis.py）根据 kind 对结果做统计计算并分档。
+    """
+    analysis = intent.get("analysis") or {}
+    atype = analysis.get("type")
+    measure_name = analysis.get("measure")
+    if not atype or not measure_name:
+        raise CompileError("analysis 缺少 type 或 measure")
+
+    model_map = {x.name: x for x in models}
+
+    # distribution 的 measure 是「原始数值列」，其他 type 的 measure 是「聚合度量」
+    if atype == "distribution":
+        dm, dphysical = _resolve_dimension(intent, models, measure_name)
+        if dphysical is None:
+            raise CompileError(f"字段「{measure_name}」未在语义模型中定义为数值列")
+        raw_col = _qualified(dm.name, dphysical, dialect)
+        from_clause, joins, _ = _build_from_and_joins(dm, model_map, dialect, {dm.name})
+        sql = f"SELECT {raw_col} AS \"value\" FROM {' '.join([from_clause] + joins)} LIMIT 10000"
+        return {"type": atype, "sql": sql, "kind": "raw_values"}
+
+    m, measure = _resolve_measure(intent, models, measure_name)
+    if measure is None:
+        raise CompileError(f"度量「{measure_name}」未在语义模型中定义")
+    measure_expr = _qualify_expr(measure.expression, m.name, dialect)
+
+    referenced = {m.name}
+    base = m
+
+    def _from_clause() -> str:
+        from_clause, joins, _ = _build_from_and_joins(base, model_map, dialect, referenced)
+        parts = [from_clause] + joins
+        return " ".join(parts)
+
+    if atype == "difference":
+        a_expr = measure_expr
+        if analysis.get("filter"):
+            a_expr = _conditional_aggregate(measure.expression, analysis["filter"], m, models, dialect)
+
+        compare_measure_name = analysis.get("compare_measure")
+        compare_filter = analysis.get("compare_filter")
+        if compare_measure_name:
+            cm, cm_measure = _resolve_measure(intent, models, compare_measure_name)
+            if cm_measure is None:
+                raise CompileError(f"度量「{compare_measure_name}」未在语义模型中定义")
+            referenced.add(cm.name)
+            b_expr = _qualify_expr(cm_measure.expression, cm.name, dialect)
+            if compare_filter:
+                b_expr = _conditional_aggregate(cm_measure.expression, compare_filter, cm, models, dialect)
+        elif compare_filter:
+            b_expr = _conditional_aggregate(measure.expression, compare_filter, m, models, dialect)
+        else:
+            raise CompileError("difference 需要 compare_measure 或 compare_filter")
+
+        sql = f"SELECT ({a_expr}) AS \"a\", ({b_expr}) AS \"b\", ({a_expr}) - ({b_expr}) AS \"差值\" FROM {_from_clause()}"
+        return {"type": atype, "sql": sql, "kind": "single_value"}
+
+    if atype in ("trend", "volatility"):
+        time_field = analysis.get("time_field")
+        granularity = analysis.get("granularity", "day")
+        tm, physical = _resolve_dimension(intent, models, time_field)
+        if physical is None:
+            raise CompileError(f"时间字段「{time_field}」未在语义模型中定义")
+        referenced.add(tm.name)
+        tq = _qualified(tm.name, physical, dialect)
+        period = _period_expr(tq, granularity, dialect)
+        sql = (
+            f"SELECT {period} AS \"period\", {measure_expr} AS \"value\" "
+            f"FROM {_from_clause()} GROUP BY {period} ORDER BY {period}"
+        )
+        return {"type": atype, "sql": sql, "kind": "time_series"}
+
+    if atype == "concentration":
+        dim_name = analysis.get("dimension")
+        top_n = analysis.get("top_n", 10)
+        dm, dphysical = _resolve_dimension(intent, models, dim_name)
+        if dphysical is None:
+            raise CompileError(f"维度「{dim_name}」未在语义模型中定义")
+        referenced.add(dm.name)
+        dq = _qualified(dm.name, dphysical, dialect)
+        sql = (
+            f"SELECT {dq} AS \"dimension\", {measure_expr} AS \"value\" "
+            f"FROM {_from_clause()} GROUP BY {dq} ORDER BY {measure_expr} DESC LIMIT {int(top_n)}"
+        )
+        total_sql = f"SELECT {measure_expr} AS \"total\" FROM {_from_clause()}"
+        return {"type": atype, "sql": sql, "extra_sql": total_sql, "kind": "top_n"}
+
+    raise CompileError(f"不支持的 analysis 类型: {atype}")
 
 
 def _base_model(intent: dict, models: list[SemanticModelDef], model_map: dict) -> SemanticModelDef:
@@ -350,8 +720,16 @@ def _referenced_models(intent: dict, models: list[SemanticModelDef]) -> set[str]
         _add_dimension(tg["field"])
     for d in intent.get("derived_measures", []) or []:
         for ref in (d.get("numerator"), d.get("denominator"), d):
-            if isinstance(ref, dict) and ref.get("measure"):
-                _add_measure(ref["measure"])
+            if isinstance(ref, dict):
+                mm = None
+                if ref.get("measure"):
+                    _add_measure(ref["measure"])
+                    mm, _ = _find_measure(models, ref["measure"])
+                f = ref.get("filter")
+                if isinstance(f, dict) and f.get("field"):
+                    # 只在度量模型里找不到该 filter 字段时，才跨模型加入（避免歧义字段误加）
+                    if mm is None or _resolve_field_physical(mm, f["field"]) is None:
+                        _add_dimension(f["field"])
         if d.get("time_field"):
             _add_dimension(d["time_field"])
         if d.get("start_field"):
@@ -379,11 +757,21 @@ def _conditional_aggregate(
     field = filter_dict.get("field")
     op = filter_dict.get("op", "=")
     value = filter_dict.get("value", "")
+    # 优先在度量所在模型解析（保持既有语义）；找不到再跨模型（支撑 join 模型的过滤字段）
     physical = _resolve_field_physical(model, field)
+    if physical is not None:
+        fm = model
+    else:
+        fm, physical = _find_dimension(models, field)
     if physical is None:
         raise CompileError(f"条件聚合字段「{field}」未在语义模型中定义")
-    translated = _translate_enum_value(models, field, value)
-    cond = f"{_qualified(model.name, physical, dialect)} {op} {_lit_value(translated)}"
+    qualified = _qualified(fm.name, physical, dialect)
+    if op == "not_in":
+        vals = [_translate_enum_value(models, field, v) for v in _as_value_list(value)]
+        cond = f"{qualified} NOT IN ({', '.join(_lit_value(v) for v in vals)})"
+    else:
+        translated = _translate_enum_value(models, field, value)
+        cond = f"{qualified} {op} {_lit_value(translated)}"
 
     if isinstance(inner, exp.Star):
         return f"SUM(CASE WHEN {cond} THEN 1 ELSE 0 END)"
@@ -466,6 +854,20 @@ def compile_intent(
         select_parts.append(f"{qualified} AS {_quote(name, dialect)}")
         group_parts.append(qualified)
 
+    # 条件聚合占比 + 分组维度冲突：带 filter 的 ratio（分子/分母是条件聚合）在分组下会把
+    # 无 filter 一侧算成组内值（静默错）。分组内 ratio（如人均 = 营收/卖家数，分子分母都不带
+    # filter）是合法的，放行。
+    for d in derived:
+        if d.get("kind") != "ratio":
+            continue
+        has_conditional = bool(
+            (d.get("numerator") or {}).get("filter") or (d.get("denominator") or {}).get("filter")
+        )
+        if has_conditional and dimension_names:
+            raise CompileError(
+                "条件聚合占比与分组维度冲突：带过滤条件的占比在分组下会算错，请去掉分组维度或改用各分组口径"
+            )
+
     # 时间粒度分组（按天/月/小时等）
     time_group = intent.get("time_group")
     if time_group and time_group.get("field"):
@@ -520,6 +922,9 @@ def compile_intent(
             where_parts.append(f"{qualified} IS NOT NULL")
         elif op == "in":
             where_parts.append(f"{qualified} IN ({value})")
+        elif op == "not_in":
+            vals = [_translate_enum_value(models, field, v) for v in _as_value_list(value)]
+            where_parts.append(f"{qualified} NOT IN ({', '.join(_lit_value(v) for v in vals)})")
         elif op == "like":
             if any(w in value for w in ("%", "_")):
                 where_parts.append(f"{qualified} LIKE {_lit(value)}")
@@ -561,16 +966,33 @@ def _build_order_limit(
     parts = ""
     if order_by:
         orders = []
+        tg = intent.get("time_group") or {}
         for ob in order_by:
             field = ob.get("field")
             direction = "ASC" if ob.get("direction", "asc").lower() != "desc" else "DESC"
-            # 优先按度量别名/派生别名排序（select 中已存在），否则按维度物理列
+            # 时间分组字段：按截断后的 period 表达式排（别名是「字段(按粒度)」，不是字段名）
+            if field and field == tg.get("field"):
+                tm, tphysical = _resolve_dimension(intent, models, field)
+                if tphysical is not None:
+                    tq = _qualified(tm.name, tphysical, dialect)
+                    period = _period_expr(tq, tg.get("granularity", "day"), dialect)
+                    orders.append(f"{period} {direction}")
+                    continue
+            # 派生度量（ratio/duration/scale 的 name）：select 里有别名，直接按别名排
+            derived_names = {d.get("name") for d in (intent.get("derived_measures") or [])}
+            if field in derived_names:
+                orders.append(f"{_quote(field, dialect)} {direction}")
+                continue
             m, physical = _find_dimension(models, field)
             m2, measure = _find_measure(models, field)
             if physical is None and measure is None:
                 raise CompileError(f"排序字段「{field}」未定义")
-            # 度量或维度都在 select 里有别名，直接按别名排
-            orders.append(f"{_quote(field, dialect)} {direction}")
+            if physical is not None:
+                # 维度：按物理列排（稳健，与 select 别名等价且不依赖别名存在）
+                orders.append(f"{_qualified(m.name, physical, dialect)} {direction}")
+            else:
+                # 度量：select 里按业务名起了别名，直接按别名排
+                orders.append(f"{_quote(field, dialect)} {direction}")
         parts += " ORDER BY " + ", ".join(orders)
     if limit is not None:
         parts += f" LIMIT {int(limit)}"
